@@ -1,0 +1,261 @@
+name: Build Zundamon Kernel (raphael 4.14)
+
+on:
+  push:
+    branches:
+      - zundamon-evo-public
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional custom GitHub Release tag (leave empty for auto)"
+        required: false
+        type: string
+      publish_release:
+        description: "Publish a GitHub Release with the built AnyKernel3 zip"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  ARCH: arm64
+  SUBARCH: arm64
+  DEFCONFIG: raphael_defconfig
+  CLANG_TAG: "14.0.6-20261022-release"
+  CLANG_TARBALL: "Clang-14.0.6-20261022.tar.gz"
+  CLANG_URL: "https://github.com/ZyCromerZ/Clang/releases/download/14.0.6-20261022-release/Clang-14.0.6-20261022.tar.gz"
+  KBUILD_BUILD_USER: "Available927"
+  KBUILD_BUILD_HOST: "GitHub-Actions"
+  KSU_MANAGER_URL: "https://github.com/tiann/KernelSU/releases/download/v3.3.1/KernelSU_v3.3.1_32680-release.apk"
+
+jobs:
+  build:
+    name: Build raphael (Clang + LLD)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Free disk space check
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL 2>/dev/null || true
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio curl device-tree-compiler \
+            flex libelf-dev libncurses-dev libssl-dev make python3 \
+            unzip xz-utils zip zstd
+
+      - name: Cache ZyCromerZ Clang 14.0.6
+        id: cache-clang
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/clang
+          key: zyc-clang-${{ env.CLANG_TAG }}
+
+      - name: Download ZyCromerZ Clang 14.0.6
+        if: steps.cache-clang.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${{ runner.temp }}/clang"
+          curl -fsSL -o "${{ runner.temp }}/${CLANG_TARBALL}" "${CLANG_URL}"
+          tar -xzf "${{ runner.temp }}/${CLANG_TARBALL}" -C "${{ runner.temp }}/clang"
+          rm -f "${{ runner.temp }}/${CLANG_TARBALL}"
+
+      - name: Configure toolchain PATH and verify versions
+        run: |
+          echo "${{ runner.temp }}/clang/bin" >> "$GITHUB_PATH"
+          "${{ runner.temp }}/clang/bin/clang" --version | head -n 2
+          "${{ runner.temp }}/clang/bin/ld.lld" --version | head -n 1
+
+      - name: Generate defconfig
+        run: |
+          set -o pipefail
+          mkdir -p out logs
+          make -j"$(nproc)" O=out \
+            ARCH=arm64 \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+            "${DEFCONFIG}" 2>&1 | tee logs/defconfig.log
+
+          echo "=== Key kernel options ==="
+          grep -E "^CONFIG_(LOCALVERSION|LTO_CLANG|SHADOW_CALL_STACK|LD_DEAD_CODE_DATA_ELIMINATION|BUILD_ARM64_APPENDED_DTB_IMAGE|BUILD_ARM64_DT_OVERLAY|COMPAT_VDSO|KSU|KSU_TAMPER_SYSCALL_TABLE|KSU_THRONE_TRACKER_ALWAYS_THREADED|BPF_SYSCALL|XDP_SOCKETS|WIREGUARD)=" out/.config || true
+
+      - name: Build kernel Image, dtbs, and dtbo.img
+        run: |
+          set -o pipefail
+          MAKE_ARGS=(
+            O=out
+            ARCH=arm64
+            LLVM=1
+            LLVM_IAS=1
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+          )
+
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" \
+            Image Image.gz dtbs dtbo.img 2>&1 | tee logs/build.log
+
+          # Build Image.gz-dtb in a second pass so DTB_OBJS discovers all generated .dtb files
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" \
+            Image.gz-dtb 2>&1 | tee -a logs/build.log
+
+          KREL=$(make -s "${MAKE_ARGS[@]}" kernelrelease)
+          BUILD_DATE=$(date -u +%Y%m%d-%H%M)
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          ZIP_NAME="Zundamon-Evo-${KREL}-${BUILD_DATE}-${SHORT_SHA}.zip"
+
+          echo "KREL=${KREL}" >> "$GITHUB_ENV"
+          echo "BUILD_DATE=${BUILD_DATE}" >> "$GITHUB_ENV"
+          echo "SHORT_SHA=${SHORT_SHA}" >> "$GITHUB_ENV"
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+
+          echo "=== Built outputs ==="
+          ls -lh out/arch/arm64/boot/Image out/arch/arm64/boot/Image.gz out/arch/arm64/boot/Image.gz-dtb out/arch/arm64/boot/dtbo.img
+
+      - name: Summarize build errors on failure
+        if: failure()
+        run: |
+          {
+            echo "### Build Failure Summary"
+            echo '```'
+            grep -nE "error:|Error [0-9]+|fatal error|undefined reference|No rule to make" logs/defconfig.log logs/build.log 2>/dev/null | tail -n 80 || true
+            echo "=== Tail of build.log ==="
+            tail -n 60 logs/build.log 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Package AnyKernel3 flashable zip
+        if: success()
+        run: |
+          set -euo pipefail
+          curl -fsSL -o ak3.zip "https://github.com/osm0sis/AnyKernel3/archive/refs/heads/master.zip"
+          unzip -q ak3.zip
+          mv AnyKernel3-master ak3
+
+          cat > ak3/anykernel.sh <<EOF
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+
+          ### AnyKernel setup
+          properties() { '
+          kernel.string=Zundamon-Evo ${KREL} for Redmi K20 Pro / Mi 9T Pro (raphael)
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=raphael
+          device.name2=raphaelin
+          device.name3=raphael_global
+          device.name4=raphael_in
+          supported.versions=
+          supported.patchlevels=
+          '; } # end properties
+
+          ### AnyKernel install
+          BLOCK=/dev/block/bootdevice/by-name/boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          dump_boot;
+          write_boot;
+          ## end install
+          EOF
+
+          cp out/arch/arm64/boot/Image ak3/Image
+          (cd ak3 && zip -r9 "../${ZIP_NAME}" . -x '*.git*')
+          sha256sum "${ZIP_NAME}" > "${ZIP_NAME}.sha256"
+          ls -lh "${ZIP_NAME}" "${ZIP_NAME}.sha256"
+
+          echo "=== Verify zip contents ==="
+          unzip -l "${ZIP_NAME}" | grep -E " Image$| anykernel.sh$| tools/ak3-core.sh$"
+
+      - name: Stage raw artifacts
+        if: always()
+        run: |
+          mkdir -p artifacts/dtb
+          cp -f out/arch/arm64/boot/Image artifacts/ 2>/dev/null || true
+          cp -f out/arch/arm64/boot/Image.gz artifacts/ 2>/dev/null || true
+          cp -f out/arch/arm64/boot/Image.gz-dtb artifacts/ 2>/dev/null || true
+          cp -f out/arch/arm64/boot/dtbo.img artifacts/ 2>/dev/null || true
+          find out/arch/arm64/boot/dts/qcom -maxdepth 1 -name '*.dtb' -exec cp -f {} artifacts/dtb/ \; 2>/dev/null || true
+          cp -f out/.config artifacts/config 2>/dev/null || true
+          cp -f logs/*.log artifacts/ 2>/dev/null || true
+
+      - name: Upload AnyKernel3 flashable zip artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Zundamon-Evo-raphael-${{ env.BUILD_DATE }}-${{ env.SHORT_SHA }}
+          path: |
+            ${{ env.ZIP_NAME }}
+            ${{ env.ZIP_NAME }}.sha256
+          if-no-files-found: error
+
+      - name: Upload raw images and logs artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: raphael-raw-and-logs-${{ github.run_id }}
+          path: artifacts/
+          if-no-files-found: warn
+
+      - name: Publish GitHub Release
+        if: success() && (github.event_name == 'push' || inputs.publish_release != false)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="v4.14.357-${BUILD_DATE}-${SHORT_SHA}"
+          fi
+
+          if [ -f out/arch/arm64/boot/dtbo.img ]; then
+            cp -f out/arch/arm64/boot/dtbo.img "dtbo-${BUILD_DATE}-${SHORT_SHA}.img"
+            EXTRA_ASSETS=("dtbo-${BUILD_DATE}-${SHORT_SHA}.img")
+          else
+            EXTRA_ASSETS=()
+          fi
+
+          cat > release-notes.md <<EOF
+          **Zundamon-Evo Kernel** for Redmi K20 Pro / Mi 9T Pro (\`raphael\` / \`raphaelin\`)
+
+          - **Kernel version**: \`${KREL}\`
+          - **Source**: fork of \`HeliumStudio-Dev/kernel_xiaomi_raphael\` (\`zundamon-evo-public\`) @ \`${SHORT_SHA}\`
+          - **Toolchain**: ZyCromerZ Clang \`${CLANG_TAG}\` + \`ld.lld\` (\`LLVM=1 LLVM_IAS=1\`, \`CONFIG_LTO_CLANG=y\`)
+          - **KernelSU**: Built-in (\`KSU_VERSION=32680\`, \`me.weishu.kernelsu\`) — use matching official [KernelSU v3.3.1 (32680)](${KSU_MANAGER_URL}) manager APK.
+
+          ### Files
+          - \`${ZIP_NAME}\`: AnyKernel3 flashable zip (ships \`Image\` only to keep your ROM's \`dtbo\` intact).
+          - \`${ZIP_NAME}.sha256\`: SHA-256 checksum.
+          - \`dtbo-${BUILD_DATE}-${SHORT_SHA}.img\`: standalone \`dtbo.img\` (only flash if your ROM expects it).
+
+          > Backup \`boot\` and \`dtbo\` before flashing.
+          EOF
+
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Zundamon-Evo ${KREL} (${BUILD_DATE})" \
+            --notes-file release-notes.md \
+            "${ZIP_NAME}" "${ZIP_NAME}.sha256" "${EXTRA_ASSETS[@]}"
+
+          echo "### Build Succeeded" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Release tag**: \`${TAG}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Kernel**: \`${KREL}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Zip**: \`${ZIP_NAME}\`" >> "$GITHUB_STEP_SUMMARY"
