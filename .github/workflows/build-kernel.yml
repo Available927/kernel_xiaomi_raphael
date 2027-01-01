@@ -1,9 +1,9 @@
-name: Build Zundamon Kernel (raphael 4.14)
+name: Build HyperX855 Kernel (raphael 4.14)
 
 on:
   push:
     branches:
-      - zundamon-evo-public
+      - hyperx855
   workflow_dispatch:
     inputs:
       release_tag:
@@ -28,11 +28,11 @@ env:
   CLANG_URL: "https://github.com/ZyCromerZ/Clang/releases/download/14.0.6-20261022-release/Clang-14.0.6-20261022.tar.gz"
   KBUILD_BUILD_USER: "Available927"
   KBUILD_BUILD_HOST: "GitHub-Actions"
-  KSU_MANAGER_URL: "https://github.com/tiann/KernelSU/releases/download/v3.3.1/KernelSU_v3.3.1_32680-release.apk"
+  SUKISU_MANAGER_URL: "https://github.com/SukiSU-Nova/SukiSU-Nova/releases/latest"
 
 jobs:
   build:
-    name: Build raphael (Clang + LLD)
+    name: Build HyperX855 (raphael Clang + LLD)
     runs-on: ubuntu-22.04
     timeout-minutes: 180
 
@@ -77,25 +77,47 @@ jobs:
           "${{ runner.temp }}/clang/bin/clang" --version | head -n 2
           "${{ runner.temp }}/clang/bin/ld.lld" --version | head -n 1
 
-      - name: Check optional custom -mllvm flags in Makefile
+      - name: Probe compiler flags against -Werror (cc-option check)
         run: |
           CLANG="${{ runner.temp }}/clang/bin/clang"
-          if ! printf 'int main(void){return 0;}\n' | "$CLANG" --target=aarch64-linux-gnu -mllvm -hot-cold-split=true -x c -c - -o /dev/null 2>/tmp/mllvm1.err; then
-            echo "Clang does not support -mllvm -hot-cold-split=true; disabling in Makefile:"
-            cat /tmp/mllvm1.err
+          probe() {
+            local desc="$1"
+            shift
+            if ! "$CLANG" --target=aarch64-linux-gnu -Werror "$@" -c -x c /dev/null -o /dev/null 2>/tmp/probe.err; then
+              echo "FAIL [$desc]:"
+              cat /tmp/probe.err
+              return 1
+            else
+              echo "OK   [$desc]"
+              return 0
+            fi
+          }
+          probe "base stack-protector" -fstack-protector-strong || true
+          probe "O3" -O3 || true
+          probe "mcpu=cortex-a55" -mcpu=cortex-a55 || true
+          probe "ffixed-x18 + scs" -ffixed-x18 -fsanitize=shadow-call-stack || true
+          probe "flto" -flto -fvisibility=default -fsplit-lto-unit || true
+          if ! probe "hot-cold-split" -mllvm -hot-cold-split=true; then
             sed -i 's/^\(KBUILD_CFLAGS[[:space:]]*+= -mllvm -hot-cold-split=true\)$/# \1/' Makefile
-          else
-            echo "OK: -mllvm -hot-cold-split=true supported"
           fi
-          if ! printf 'int main(void){return 0;}\n' | "$CLANG" --target=aarch64-linux-gnu -mllvm -regalloc-enable-advisor=release -x c -c - -o /dev/null 2>/tmp/mllvm2.err; then
-            echo "Clang does not support -mllvm -regalloc-enable-advisor=release (MLGO); disabling in Makefile:"
-            cat /tmp/mllvm2.err
+          if ! probe "mlgo regalloc" -mllvm -regalloc-enable-advisor=release; then
             sed -i 's/^\(KBUILD_CFLAGS[[:space:]]*+= -mllvm -regalloc-enable-advisor=release\)$/# \1/' Makefile
             sed -i 's/^\(LDFLAGS[[:space:]]*+= -mllvm -regalloc-enable-advisor=release\)$/# \1/' Makefile
-          else
-            echo "OK: -mllvm -regalloc-enable-advisor=release supported"
           fi
-          rm -f /tmp/mllvm1.err /tmp/mllvm2.err
+          if ! probe "init-stack-zero" -ftrivial-auto-var-init=zero; then
+            if probe "init-stack-zero + enable flag" -ftrivial-auto-var-init=zero -enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang; then
+              echo "NOTE: keeping init-stack-zero with enable flag (reordering in Makefile)"
+              sed -i 's/KBUILD_CFLAGS  += -ftrivial-auto-var-init=zero/KBUILD_CFLAGS  += $(call cc-option, -enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang)\nKBUILD_CFLAGS  += -ftrivial-auto-var-init=zero/' Makefile
+              sed -i '0,/enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang/{p}; /enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang/d' Makefile
+            else
+              echo "DISABLING -ftrivial-auto-var-init=zero"
+              sed -i 's/^\(KBUILD_CFLAGS[[:space:]]*+= -ftrivial-auto-var-init=zero\)$/# \1/' Makefile
+            fi
+          fi
+          probe "combined" -Qunused-arguments -Werror=unknown-warning-option -Werror=ignored-optimization-argument -O3 -mcpu=cortex-a55 -ffixed-x18 -fsanitize=shadow-call-stack -flto -fvisibility=default -fsplit-lto-unit -mllvm -hot-cold-split=true -mllvm -regalloc-enable-advisor=release -fstack-protector-strong || true
+          probe "combined + init-stack-zero" -Qunused-arguments -Werror=unknown-warning-option -Werror=ignored-optimization-argument -O3 -mcpu=cortex-a55 -ffixed-x18 -fsanitize=shadow-call-stack -flto -fvisibility=default -fsplit-lto-unit -mllvm -hot-cold-split=true -mllvm -regalloc-enable-advisor=release -ftrivial-auto-var-init=zero -fstack-protector-strong || true
+          probe "combined + init-stack-zero + enable" -Qunused-arguments -Werror=unknown-warning-option -Werror=ignored-optimization-argument -O3 -mcpu=cortex-a55 -ffixed-x18 -fsanitize=shadow-call-stack -flto -fvisibility=default -fsplit-lto-unit -mllvm -hot-cold-split=true -mllvm -regalloc-enable-advisor=release -enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang -ftrivial-auto-var-init=zero -fstack-protector-strong || true
+          rm -f /tmp/probe.err
 
       - name: Generate defconfig
         run: |
@@ -109,8 +131,8 @@ jobs:
             CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
             "${DEFCONFIG}" 2>&1 | tee logs/defconfig.log
 
-          echo "=== Key kernel options ==="
-          grep -E "^CONFIG_(LOCALVERSION|LTO_CLANG|SHADOW_CALL_STACK|LD_DEAD_CODE_DATA_ELIMINATION|BUILD_ARM64_APPENDED_DTB_IMAGE|BUILD_ARM64_DT_OVERLAY|COMPAT_VDSO|KSU|KSU_TAMPER_SYSCALL_TABLE|KSU_THRONE_TRACKER_ALWAYS_THREADED|BPF_SYSCALL|XDP_SOCKETS|WIREGUARD)=" out/.config || true
+          echo "=== Key HyperX855 options ==="
+          grep -E "^CONFIG_(LOCALVERSION|LTO_CLANG|SHADOW_CALL_STACK|LRU_GEN|LRU_GEN_ENABLED|ZRAM|ZRAM_BACKEND_LZO|ZRAM_BACKEND_LZ4|ZRAM_BACKEND_ZSTD|ZRAM_DEF_COMP|ZRAM_DEF_COMP_LZORLE|KSU|KSU_SUSFS|KSU_SUSFS_SUS_PATH|KSU_SUSFS_SUS_MOUNT|KSU_SUSFS_SUS_KSTAT|KSU_SUSFS_SPOOF_UNAME|KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS|KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG|KSU_SUSFS_OPEN_REDIRECT|KSU_SUSFS_SUS_MAP|KSU_SUSFS_PRIORITY_UID_FILTER|WIREGUARD|XDP_SOCKETS)=" out/.config || true
 
       - name: Build kernel Image, dtbs, and dtbo.img
         run: |
@@ -134,7 +156,7 @@ jobs:
           KREL=$(make -s "${MAKE_ARGS[@]}" kernelrelease)
           BUILD_DATE=$(date -u +%Y%m%d-%H%M)
           SHORT_SHA=$(git rev-parse --short HEAD)
-          ZIP_NAME="Zundamon-Evo-${KREL}-${BUILD_DATE}-${SHORT_SHA}.zip"
+          ZIP_NAME="HyperX855-${KREL}-${BUILD_DATE}-${SHORT_SHA}.zip"
 
           echo "KREL=${KREL}" >> "$GITHUB_ENV"
           echo "BUILD_DATE=${BUILD_DATE}" >> "$GITHUB_ENV"
@@ -170,7 +192,7 @@ jobs:
 
           ### AnyKernel setup
           properties() { '
-          kernel.string=Zundamon-Evo ${KREL} for Redmi K20 Pro / Mi 9T Pro (raphael)
+          kernel.string=HyperX855 ${KREL} (SukiSU-Nova + SuSFS) for Redmi K20 Pro (raphael)
           do.devicecheck=1
           do.modules=0
           do.systemless=0
@@ -221,7 +243,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: Zundamon-Evo-raphael-${{ env.BUILD_DATE }}-${{ env.SHORT_SHA }}
+          name: HyperX855-raphael-${{ env.BUILD_DATE }}-${{ env.SHORT_SHA }}
           path: |
             ${{ env.ZIP_NAME }}
             ${{ env.ZIP_NAME }}.sha256
@@ -231,7 +253,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: raphael-raw-and-logs-${{ github.run_id }}
+          name: HyperX855-raw-and-logs-${{ github.run_id }}
           path: artifacts/
           if-no-files-found: warn
 
@@ -243,7 +265,7 @@ jobs:
           set -euo pipefail
           TAG="${{ inputs.release_tag }}"
           if [ -z "$TAG" ]; then
-            TAG="v4.14.357-${BUILD_DATE}-${SHORT_SHA}"
+            TAG="HyperX855-${BUILD_DATE}-${SHORT_SHA}"
           fi
 
           if [ -f out/arch/arm64/boot/dtbo.img ]; then
@@ -254,12 +276,18 @@ jobs:
           fi
 
           cat > release-notes.md <<EOF
-          **Zundamon-Evo Kernel** for Redmi K20 Pro / Mi 9T Pro (\`raphael\` / \`raphaelin\`)
+          **HyperX855 Kernel** for Redmi K20 Pro / Mi 9T Pro (\`raphael\` / \`raphaelin\`)
+          Based on \`HeliumStudio-Dev/kernel_xiaomi_raphael\` (\`zundamon-evo-public\`) @ \`${SHORT_SHA}\`
 
+          ### Features
           - **Kernel version**: \`${KREL}\`
-          - **Source**: fork of \`HeliumStudio-Dev/kernel_xiaomi_raphael\` (\`zundamon-evo-public\`) @ \`${SHORT_SHA}\`
+          - **Root**: **SukiSU-Nova** (\`builtin\` branch) — install matching manager from [SukiSU-Nova Releases](${SUKISU_MANAGER_URL})
+          - **Hiding**: **SuSFS v2.4.0** (inline hooks, SUS_PATH, SUS_MOUNT, SUS_KSTAT, SPOOF_UNAME, HIDE_KSU_SUSFS_SYMBOLS, SPOOF_CMDLINE_OR_BOOTCONFIG, OPEN_REDIRECT, SUS_MAP, PRIORITY_UID_FILTER)
+          - **ZRAM**: Default **6 GiB** (\`zram0\` on first boot init, freely resizable after reset)
+          - **ZRAM Compressor**: Default **LZO-RLE** (\`lz4\` and \`zstd\` backends also available)
+          - **MGLRU**: Enabled by default (\`CONFIG_LRU_GEN=y\`, \`CONFIG_LRU_GEN_ENABLED=y\`)
+          - **Swappiness**: Default **180**, **unlocked** (\`0644\`, writable 0–200)
           - **Toolchain**: ZyCromerZ Clang \`${CLANG_TAG}\` + \`ld.lld\` (\`LLVM=1 LLVM_IAS=1\`, \`CONFIG_LTO_CLANG=y\`)
-          - **KernelSU**: Built-in (\`KSU_VERSION=32680\`, \`me.weishu.kernelsu\`) — use matching official [KernelSU v3.3.1 (32680)](${KSU_MANAGER_URL}) manager APK.
 
           ### Files
           - \`${ZIP_NAME}\`: AnyKernel3 flashable zip (ships \`Image\` only to keep your ROM's \`dtbo\` intact).
@@ -271,7 +299,7 @@ jobs:
 
           gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
-            --title "Zundamon-Evo ${KREL} (${BUILD_DATE})" \
+            --title "HyperX855 ${KREL} (${BUILD_DATE})" \
             --notes-file release-notes.md \
             "${ZIP_NAME}" "${ZIP_NAME}.sha256" "${EXTRA_ASSETS[@]}"
 

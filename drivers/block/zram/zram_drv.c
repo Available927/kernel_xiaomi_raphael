@@ -2415,6 +2415,8 @@ static void zram_reset_device(struct zram *zram)
 	up_write(&zram->init_lock);
 }
 
+static bool zram0_default_size_applied;
+
 static ssize_t disksize_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t len)
 {
@@ -2433,6 +2435,12 @@ static ssize_t disksize_store(struct device *dev,
 		pr_info("Cannot change disksize for initialized device\n");
 		err = -EBUSY;
 		goto out_unlock;
+	}
+
+	/* HyperX855: default zram0 to 6 GiB on first boot init; manual resize stays unlocked after reset. */
+	if (zram->disk->first_minor == 0 && !zram0_default_size_applied) {
+		disksize = 6ULL * 1024 * 1024 * 1024;
+		zram0_default_size_applied = true;
 	}
 
 	disksize = PAGE_ALIGN(disksize);

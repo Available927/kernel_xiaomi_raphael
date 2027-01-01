@@ -167,7 +167,7 @@ struct scan_control {
 /*
  * From 0 .. MAX_SWAPPINESS.  Higher means more swappy.
  */
-int vm_swappiness = 160;
+int vm_swappiness = 180;
 /*
  * The total number of pages which are beyond the high watermark within all
  * zones.
