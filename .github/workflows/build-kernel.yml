@@ -77,6 +77,26 @@ jobs:
           "${{ runner.temp }}/clang/bin/clang" --version | head -n 2
           "${{ runner.temp }}/clang/bin/ld.lld" --version | head -n 1
 
+      - name: Check optional custom -mllvm flags in Makefile
+        run: |
+          CLANG="${{ runner.temp }}/clang/bin/clang"
+          if ! printf 'int main(void){return 0;}\n' | "$CLANG" --target=aarch64-linux-gnu -mllvm -hot-cold-split=true -x c -c - -o /dev/null 2>/tmp/mllvm1.err; then
+            echo "Clang does not support -mllvm -hot-cold-split=true; disabling in Makefile:"
+            cat /tmp/mllvm1.err
+            sed -i 's/^\(KBUILD_CFLAGS[[:space:]]*+= -mllvm -hot-cold-split=true\)$/# \1/' Makefile
+          else
+            echo "OK: -mllvm -hot-cold-split=true supported"
+          fi
+          if ! printf 'int main(void){return 0;}\n' | "$CLANG" --target=aarch64-linux-gnu -mllvm -regalloc-enable-advisor=release -x c -c - -o /dev/null 2>/tmp/mllvm2.err; then
+            echo "Clang does not support -mllvm -regalloc-enable-advisor=release (MLGO); disabling in Makefile:"
+            cat /tmp/mllvm2.err
+            sed -i 's/^\(KBUILD_CFLAGS[[:space:]]*+= -mllvm -regalloc-enable-advisor=release\)$/# \1/' Makefile
+            sed -i 's/^\(LDFLAGS[[:space:]]*+= -mllvm -regalloc-enable-advisor=release\)$/# \1/' Makefile
+          else
+            echo "OK: -mllvm -regalloc-enable-advisor=release supported"
+          fi
+          rm -f /tmp/mllvm1.err /tmp/mllvm2.err
+
       - name: Generate defconfig
         run: |
           set -o pipefail
